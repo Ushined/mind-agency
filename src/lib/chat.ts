@@ -507,11 +507,197 @@ function createProviderStream(
   });
 }
 
+// ── MCP Runtime Integration (P1: MCP-native execution) ──
+
+/**
+ * Determine if the MCP Runtime path should be used instead of relay.
+ * Returns true when tool calling is needed.
+ */
+function shouldUseMCPRuntime(agentName: string, userMessage: string, optsOverrides?: Record<string, unknown>): boolean {
+  // If explicitly disabled via optsOverrides (noMcp mode), use relay
+  if (optsOverrides) {
+    // noMcp mode sets allowedTools to empty array
+    if (Array.isArray(optsOverrides.allowedTools) && optsOverrides.allowedTools.length === 0) {
+      return false;
+    }
+    // mcpServers explicitly set to empty/null/undefined
+    if ('mcpServers' in optsOverrides && !optsOverrides.mcpServers) {
+      return false;
+    }
+    if (optsOverrides.mcpServers && typeof optsOverrides.mcpServers === 'object' &&
+        Object.keys(optsOverrides.mcpServers as object).length === 0) {
+      return false;
+    }
+  }
+
+  // Check for workflow notifications (agent has pending workflow tasks)
+  const notifDir = path.join(AGENTS_DIR, agentName, '.workflow-notifications');
+  try {
+    if (fs.existsSync(notifDir)) {
+      const files = fs.readdirSync(notifDir).filter(f => f.endsWith('.json'));
+      if (files.length > 0) return true;
+    }
+  } catch {}
+
+  // Check for tool-related keywords in the message
+  const lowerMsg = userMessage.toLowerCase();
+  const toolIndicators = [
+    'workflow', 'callback', '工具', 'tool', '群组', 'group', '邮件', 'email',
+    '记忆', 'memory', '搜索', 'search', '任务', 'task', '工作流',
+    '发送', 'send', '创建', 'create', '审批', 'approve', '文件', 'file',
+    '执行', 'execute', 'bash', 'shell', '命令', 'command', '调用',
+    'group_send', 'email_send', 'workflow_callback', 'agent_memory',
+  ];
+  if (toolIndicators.some(kw => lowerMsg.includes(kw.toLowerCase()))) {
+    return true;
+  }
+
+  // Check agent config for allowedTools (if configured, agent is tool-enabled)
+  try {
+    const config = loadAgentConfig(agentName);
+    if (config?.allowedTools && config.allowedTools.length > 0) {
+      return true;
+    }
+  } catch {}
+
+  return false;
+}
+
+/**
+ * Create a chat stream using the MCP Runtime (tool-enabled path).
+ * Returns null if MCP Runtime cannot be initialized (falls back to relay).
+ */
+async function createMCPRuntimeStream(
+  agentName: string,
+  userMessage: string,
+  groupName?: string,
+  modelOverride?: string
+): Promise<ReadableStream<ChatEvent> | null> {
+  try {
+    const { getMCPRuntime } = await import('./mcp-runtime');
+    const { getToolSelector } = await import('./tool-selector');
+    const { getToolRegistry } = await import('./tool-registry-enhanced');
+
+    // Initialize tool registry
+    const registry = getToolRegistry();
+    await registry.initialize();
+
+    // Select tools for this task
+    const selector = getToolSelector();
+    const selection = await selector.selectTools({
+      agentName,
+      taskDescription: userMessage,
+      groupName,
+    });
+
+    if (selection.tools.length === 0) {
+      console.log(`[chat] ${agentName}: no tools selected, falling back to relay`);
+      return null;
+    }
+
+    console.log(`[chat] ${agentName}: MCP Runtime path activated (${selection.tools.length} tools, reason: ${selection.reason})`);
+
+    // Build system prompt
+    let systemPrompt = '';
+    try {
+      const { getAgency } = await import('./agency');
+      const agency = getAgency();
+      const agentProxy = agency.getAgent(agentName);
+      if (agentProxy) {
+        systemPrompt = agentProxy.buildSystemPrompt(groupName);
+      }
+    } catch (e) {
+      console.error('[chat] buildSystemPrompt:', e);
+    }
+
+    if (!systemPrompt) {
+      // Fallback: build a minimal system prompt
+      try {
+        const config = loadAgentConfig(agentName);
+        const identityPath = path.join(AGENTS_DIR, agentName, 'CLAUDE.md');
+        if (fs.existsSync(identityPath)) {
+          systemPrompt = fs.readFileSync(identityPath, 'utf-8');
+        }
+        const memCtx = getMemoryContext(agentName);
+        if (memCtx) systemPrompt += '\n' + memCtx;
+      } catch (e) {
+        console.error('[chat] fallback systemPrompt:', e);
+      }
+    }
+
+    // Add tool usage instructions to system prompt
+    systemPrompt += '\n\n## 工具使用说明\n你可以调用以下工具来完成任务。使用工具时，按照工具的 input_schema 提供参数。\n完成工具调用后，根据返回的 Observation 结果决定下一步行动。\n形成 Thought → Action → Tool → Observation 的闭环。';
+
+    // Execute via MCP Runtime with Scheduler integration
+    const runtime = getMCPRuntime();
+
+    // Create a managed task in the Scheduler
+    let schedulerTaskId: string | undefined;
+    let schedulerInstance: any = null;
+    try {
+      const { getScheduler } = await import('./scheduler-control');
+      schedulerInstance = getScheduler();
+      const task = schedulerInstance.createTask({
+        description: userMessage.slice(0, 200),
+        assignedAgent: agentName,
+        groupId: groupName,
+        priority: 'normal',
+        maxRetries: 3,
+      });
+      schedulerTaskId = task.id;
+      schedulerInstance.updateTaskState(task.id, 'executing');
+    } catch (e) {
+      console.error('[chat] scheduler task creation:', e);
+    }
+
+    const { stream } = runtime.execute({
+      agentName,
+      userMessage,
+      groupName,
+      systemPrompt,
+      tools: selection.tools,
+      model: modelOverride,
+      onObservation: (observation) => {
+        if (schedulerTaskId && schedulerInstance) {
+          try { schedulerInstance.reportObservation(schedulerTaskId, observation); } catch {}
+        }
+      },
+      onComplete: (success, reply) => {
+        if (schedulerTaskId && schedulerInstance) {
+          try {
+            if (success) {
+              schedulerInstance.completeTask(schedulerTaskId, reply);
+            } else {
+              schedulerInstance.updateTaskState(schedulerTaskId, 'failed');
+            }
+          } catch {}
+        }
+      },
+    });
+
+    return stream;
+  } catch (err: any) {
+    console.error(`[chat] ${agentName}: createMCPRuntimeStream error:`, err.message);
+    return null;
+  }
+}
+
 export async function createChatStream(agentName: string, userMessage: string, groupName?: string, modelOverride?: string, optsOverrides?: Record<string, unknown>, fresh?: boolean): Promise<ReadableStream<ChatEvent>> {
   const agentDir = path.join(AGENTS_DIR, agentName);
   if (!fs.existsSync(agentDir)) return quickError(`Agent "${agentName}" not found`);
 
-  // ── Route ALL requests through relay (RAG + token billing) ──
+  // ── MCP-native path: when tools are needed, use MCP Runtime ──
+  // Agent Brain → Tool Selector → MCP Runtime → Tool Executor → Observation → Agent
+  if (shouldUseMCPRuntime(agentName, userMessage, optsOverrides)) {
+    try {
+      const mcpStream = await createMCPRuntimeStream(agentName, userMessage, groupName, modelOverride);
+      if (mcpStream) return mcpStream;
+    } catch (err: any) {
+      console.error(`[chat] ${agentName}: MCP Runtime error, falling back to relay:`, err.message);
+    }
+  }
+
+  // ── Relay path: simple text queries (RAG + token billing, no tools) ──
   // Agent → Relay → RAG → AI Provider
   try {
     const { relay } = await import('./relay');
@@ -795,9 +981,13 @@ export async function chatOnce(agentName: string, userMessage: string, groupName
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        events.push(value);
-        if (value.type === 'text') reply += value.content || '';
-        if (value.type === 'done') break;
+        // Handle both Uint8Array (relay path) and ChatEvent (MCP Runtime path)
+        const event: ChatEvent = value instanceof Uint8Array
+          ? JSON.parse(new TextDecoder().decode(value))
+          : value;
+        events.push(event);
+        if (event.type === 'text') reply += event.content || '';
+        if (event.type === 'done') break;
       }
     })();
     try {

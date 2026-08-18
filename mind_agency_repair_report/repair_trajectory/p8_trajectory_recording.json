@@ -1,0 +1,194 @@
+{
+  "phase": "P8",
+  "title": "Complete Trajectory Recording",
+  "objective": "Implement unified trajectory recording that captures the full lifecycle of agent tasks across all system components, replacing disconnected silos of tool-logs, failure-analysis, reviews, and audit with a single correlated trajectory.",
+  "status": "completed",
+  "startedAt": "2026-08-18T09:33:10Z",
+  "completedAt": "2026-08-18T10:45:00Z",
+
+  "problem_statement": {
+    "summary": "Before P8, Mind Agency had disconnected logging silos: tool-logs recorded tool calls, failure-analyzer recorded failures, reviewer recorded reviews, and audit recorded file operations. These were not correlated, making it impossible to trace a single task's full lifecycle or replay execution for debugging.",
+    "issues": [
+      "No unified trajectory ID linking all stages of a task lifecycle",
+      "Tool logs, failure analysis, and reviews were in separate files with no correlation",
+      "Impossible to replay execution for debugging or benchmarking",
+      "No aggregated metrics (total tool calls, failures, retries, review rounds, token cost) per task",
+      "No queryable index for finding trajectories by agent, status, or time range",
+      "Benchmarking platform (from earlier experiment) lacked trajectory-level data"
+    ]
+  },
+
+  "design": {
+    "architecture": "Single TrajectoryRecorder per task, initialized at task creation in Scheduler, passed to MCP Runtime for execution-level recording, and recording steps from Failure Analyzer, Reviewer, and Experience Memory.",
+    "lifecycle_stages": [
+      "task_created — Task created in Scheduler",
+      "dispatched — Task dispatched to agent",
+      "thinking — Agent reasoning (LLM thinking blocks)",
+      "tool_call — Agent called a tool",
+      "tool_result — Tool returned a result",
+      "observation — Observation recorded (success or failure)",
+      "failure_analyzed — Failure Analyzer classified the failure",
+      "decision — Scheduler made a decision (retry/replace/abort)",
+      "review — Reviewer assessed output quality",
+      "rework — Task sent back for rework",
+      "experience — Experience recorded in Memory",
+      "completed — Task completed successfully",
+      "failed — Task failed",
+      "aborted — Task aborted"
+    ],
+    "storage": {
+      "trajectory_dir": ".mind/trajectories/",
+      "per_trajectory": "<trajectoryId>.json (full trajectory with all steps)",
+      "index": "index.json (queryable index with byAgent and byTask mappings)"
+    },
+    "correlation": "Each trajectory has a unique ID (traj_<timestamp>_<random>). Steps reference the same trajectoryId. Tasks link to trajectories via task.trajectoryId field."
+  },
+
+  "implementation": {
+    "files_created": [
+      {
+        "path": "src/lib/trajectory-recorder.ts",
+        "lines": 813,
+        "description": "Core TrajectoryRecorder class with 14 lifecycle stages, convenience methods, persistence, indexing, query functions, statistics, and formatting utilities."
+      },
+      {
+        "path": "tests/trajectory-recorder.test.ts",
+        "lines": 420,
+        "description": "Comprehensive test suite covering constructor, recordStep, lifecycle stage recorders, status transitions, module-level functions, queries, statistics, and formatting."
+      }
+    ],
+    "files_modified": [
+      {
+        "path": "src/lib/mcp-runtime.ts",
+        "changes": [
+          "Added TrajectoryRecorder import",
+          "Added trajectoryRecorder parameter to MCPRuntimeOptions",
+          "Record thinking steps when LLM thinking blocks are received",
+          "Record tool_call steps when tool_use blocks are received from API",
+          "Record tool_result steps after tool execution with success/failure info",
+          "Record completion on successful execution with token cost",
+          "Record failure on execution error"
+        ]
+      },
+      {
+        "path": "src/lib/scheduler-control.ts",
+        "changes": [
+          "Added trajectory recorder imports (startRecording, getRecorder, stopRecording)",
+          "Added trajectoryId field to ManagedTask interface",
+          "Start trajectory recording in createTask()",
+          "Record dispatch step in dispatchTask() with enriched prompt",
+          "Record observation in reportObservation()",
+          "Record failure analysis in handleFailure() after Failure Analyzer runs",
+          "Record failure experience in handleFailure() after Experience Memory records",
+          "Record decision in handleFailure() after decideAction() executes",
+          "Record review in completeTask() after Reviewer assesses output",
+          "Record rework in triggerRework() when review fails",
+          "Record completion in markTaskCompleted() after successful review",
+          "Record success experience in markTaskCompleted()",
+          "Record failure in markTaskFailedByReview() when review rounds exhausted",
+          "Record abort in executeDecision() for abort case",
+          "Added getTrajectoryStats(), getTrajectoryForTask(), queryTrajectories() API methods"
+        ]
+      }
+    ]
+  },
+
+  "integration_points": {
+    "mcp_runtime": {
+      "file": "src/lib/mcp-runtime.ts",
+      "hook": "MCPRuntimeOptions.trajectoryRecorder",
+      "stages_recorded": ["thinking", "tool_call", "tool_result", "completed", "failed"],
+      "data_captured": "LLM thinking summaries, tool names/inputs/outputs, execution times, success/failure, token cost"
+    },
+    "scheduler": {
+      "file": "src/lib/scheduler-control.ts",
+      "hook": "createTask() → startRecording()",
+      "stages_recorded": ["task_created", "dispatched", "observation", "failure_analyzed", "decision", "review", "rework", "experience", "completed", "failed", "aborted"],
+      "data_captured": "Task lifecycle from creation to completion, including all decisions, reviews, and experiences"
+    },
+    "failure_analyzer": {
+      "indirect": true,
+      "via": "Scheduler.handleFailure() calls recorder.recordFailureAnalysis()",
+      "data_captured": "Failure type, root cause, severity, suggested action"
+    },
+    "reviewer": {
+      "indirect": true,
+      "via": "Scheduler.completeTask() calls recorder.recordReview()",
+      "data_captured": "Verdict, score, strategy, feedback, suggestions, review round"
+    },
+    "experience_memory": {
+      "indirect": true,
+      "via": "Scheduler calls recorder.recordExperience() after recording to Experience Memory",
+      "data_captured": "Experience type (failure/success/recovery), lesson summary"
+    }
+  },
+
+  "metrics_captured": {
+    "per_step": ["stepIndex", "timestamp", "stage", "agent", "tokenCost", "executionTimeMs", "success"],
+    "aggregated_per_trajectory": [
+      "totalSteps",
+      "totalToolCalls",
+      "totalFailures",
+      "totalRetries",
+      "totalReviewRounds",
+      "finalReviewScore",
+      "finalVerdict",
+      "totalTokenCost",
+      "totalExecutionTimeMs"
+    ],
+    "global_stats": [
+      "totalTrajectories",
+      "activeTrajectories",
+      "completedTrajectories",
+      "failedTrajectories",
+      "avgStepsPerTrajectory",
+      "avgToolCallsPerTrajectory",
+      "avgReviewRounds",
+      "avgTokenCost",
+      "avgExecutionTimeMs",
+      "failureRate",
+      "reworkRate",
+      "byStage (distribution)",
+      "byAgent (distribution)"
+    ]
+  },
+
+  "query_capabilities": {
+    "getTrajectory": "Load full trajectory by ID from file system",
+    "getTrajectoryByTaskId": "Find trajectory by associated task ID via index",
+    "queryTrajectories": "Filter by agent, status, stage, time range, with limit",
+    "getTrajectoriesForAgent": "Get all trajectories for a specific agent",
+    "getTrajectoryStats": "Get aggregate statistics across all trajectories"
+  },
+
+  "test_coverage": {
+    "total_tests": 28,
+    "categories": [
+      "Constructor tests (4): initialization, optional fields, initial step, persistence",
+      "recordStep tests (6): step addition, tool call counting, failure counting, retry counting, review tracking, metric accumulation",
+      "Lifecycle stage recorders (7): dispatch, thinking, tool_call, tool_result, failure_analysis, review, experience",
+      "Status transitions (3): completed, failed, aborted",
+      "Module-level functions (6): startRecording, getRecorder, stopRecording, getTrajectory, getTrajectoryByTaskId",
+      "Query functions (4): queryTrajectories (agent filter, status filter, limit), getTrajectoriesForAgent",
+      "Statistics (1): getTrajectoryStats with multiple trajectories",
+      "Formatting (1): formatTrajectorySummary output"
+    ]
+  },
+
+  "before_after_comparison": {
+    "before": {
+      "logging_silos": ["tool-logs (per-agent)", "failure-analysis (per-failure)", "review-logs (per-review)", "audit-logs (per-action)"],
+      "correlation": "None — no shared ID across silos",
+      "replay": "Impossible — cannot reconstruct execution order",
+      "metrics": "Per-silo only, no aggregated per-task metrics",
+      "query": "Per-silo file scanning only"
+    },
+    "after": {
+      "unified_storage": ".mind/trajectories/<id>.json with all steps",
+      "correlation": "Single trajectoryId links all stages",
+      "replay": "Full replay via formatTrajectorySummary() or step-by-step iteration",
+      "metrics": "Aggregated per-trajectory + global stats",
+      "query": "Indexed by agent and task, filterable by status/stage/time"
+    }
+  }
+}

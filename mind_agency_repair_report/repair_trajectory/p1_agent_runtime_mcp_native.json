@@ -1,0 +1,57 @@
+[
+  {
+    "timestamp": "2026-08-17T15:10:00Z",
+    "phase": "P1-1",
+    "file_changed": "src/lib/observation.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Observation 机制 — 结构化工具调用结果记录。定义 Observation 接口 {action, tool, input, success, result, error, timestamp, duration_ms, agent}。实现 ObservationTracker 类，记录每次工具调用的结果，持久化到 .mind/tool-logs/ 和 .mind/trajectories/。",
+    "reason": "当前系统缺少 Observation 机制。Tool 调用后没有结构化反馈，Agent 无法根据工具结果继续执行。需要形成 Thought → Action → Tool → Observation 闭环。",
+    "before_behavior": "工具调用后无结构化反馈。processWorkflowCallbacks 依赖正则解析回复文本中的 workflow_callback() 格式，极不可靠。",
+    "after_behavior": "每次工具调用返回结构化 Observation {action, tool, input, success, result, error, timestamp}。ObservationTracker 记录完整轨迹，持久化到磁盘。Agent 可根据 Observation 决定下一步行动。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:12:00Z",
+    "phase": "P1-2",
+    "file_changed": "src/lib/tool-registry-enhanced.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Tool Registry — 统一管理 55+ 个 MCP 工具的注册表。从 11 个工具模块动态加载工具定义，存储 {tool_name, description, input_schema, availability, permission, category, handler}。提供工具发现、权限检查、分类过滤功能。",
+    "reason": "当前系统没有统一的工具注册表。工具定义分散在各 MCP 模块中，无法集中管理和查询。Tool Selector 需要一个统一的注册表来选择工具。",
+    "before_behavior": "工具定义分散在 mcp/tools/*.ts 中，无统一注册表。claude-proxy.ts 的 getMcpTools() 每次调用都重新加载所有工具定义。",
+    "after_behavior": "ToolRegistry 单例管理所有 55+ 工具定义。支持按 Agent 权限过滤、按类别查询、转换为 AnthropicTool 格式。初始化一次后缓存。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:14:00Z",
+    "phase": "P1-3",
+    "file_changed": "src/lib/tool-selector.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Tool Selector — 根据任务描述、Agent 权限、可用性智能选择工具。实现关键词匹配（中英文）将任务映射到工具类别，支持 allowedTools/disallowedTools 过滤，始终包含内置文件系统工具。",
+    "reason": "当前系统无工具选择机制。要么所有工具都可用（但 relay 路径不支持），要么无工具可用（noMcp 模式）。需要根据任务智能选择工具集。",
+    "before_behavior": "无工具选择机制。Agent 通过 relay 路径时无法使用任何工具。通过 SDK 路径时所有工具都可用但路径不可达。",
+    "after_behavior": "ToolSelector 根据任务描述匹配工具类别，结合 Agent 权限过滤，返回适用的工具集。支持 forceAllTools 和 allowedToolsOverride。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:16:00Z",
+    "phase": "P1-4",
+    "file_changed": "src/lib/mcp-runtime.ts",
+    "change_type": "NEW",
+    "change_description": "创建 MCP Runtime — 核心代理循环引擎。实现 Agent Brain → Tool Selector → MCP Runtime → Tool Executor → Environment → Observation → Agent 完整闭环。包含：API 流式调用、工具执行（直接导入处理器，无子进程）、结构化 Observation 生成、Token 计费、RAG 注入、审计日志。",
+    "reason": "当前系统缺少 MCP-native 执行引擎。relay 路径不支持工具调用，SDK 路径是死代码。需要一个独立的运行时来管理工具调用循环。",
+    "before_behavior": "Agent 通过 relay 路径只能进行单次文本请求/响应。无法调用工具、无法执行多轮对话、无法获得工具结果反馈。",
+    "after_behavior": "MCP Runtime 实现完整代理循环：发送消息+工具到 API → 接收 tool_use 响应 → 执行工具 → 生成 Observation → 追加 tool_result → 循环直到完成。支持最多 15 轮工具调用。保留 relay 的 RAG 注入和 Token 计费功能。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:18:00Z",
+    "phase": "P1-5",
+    "file_changed": "src/lib/chat.ts",
+    "change_type": "MODIFIED",
+    "change_description": "修改 createChatStream() — 在 relay 路径前插入 MCP Runtime 条件路由。新增 shouldUseMCPRuntime() 检测工具需求（工作流通知、工具关键词、Agent 配置），新增 createMCPRuntimeStream() 构建 MCP Runtime 流。修改 chatOnce() 支持 Uint8Array 和 ChatEvent 两种流格式。",
+    "reason": "这是核心断裂点 — createChatStream() 始终通过 relay 路由（chat.ts:514-559），relay 不发送 tools 参数，导致 55+ 个 MCP 工具全部不可达。SDK+MCP 路径是死代码。",
+    "before_behavior": "createChatStream() 始终路由到 relay()。relay() 不发送 tools 参数给 AI Provider，返回纯文本。Agent 无法调用任何工具。chatOnce() 无法正确解析 relay 的 Uint8Array 流格式，导致自动响应获取空回复。",
+    "after_behavior": "createChatStream() 根据任务需求条件路由：需要工具时走 MCP Runtime 路径（支持 tool_use/tool_result 循环），简单文本查询走 relay 路径（保持原有 RAG+计费功能）。chatOnce() 兼容两种流格式（Uint8Array 和 ChatEvent）。回退机制：MCP Runtime 失败时自动降级到 relay。",
+    "test_result": "待测试"
+  }
+]

@@ -1,0 +1,57 @@
+[
+  {
+    "timestamp": "2026-08-17T15:30:00Z",
+    "phase": "P2-1",
+    "file_changed": "src/lib/scheduler-control.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Scheduler 控制平面 — 统一的任务调度和决策中心。实现 ManagedTask 生命周期管理（created→planning→scheduled→executing→observing→analyzing→replanning→completed/failed/terminated），Agent Pool 管理（状态追踪、失败计数、能力匹配），5种决策动作（retry, replace_agent, modify_workflow, create_subtask, terminate_branch），分支管理（创建/终止无用分支），决策日志持久化到 .mind/scheduler-logs/。",
+    "reason": "当前系统缺少控制平面。工作流引擎只处理 DAG 步骤调度，无全局任务管理。失败后只有简单重试，无重规划能力。Benchmark 显示 replanning success = 0%, self-correction rate = 0%。",
+    "before_behavior": "Plan → Execute → Failure → Stop。工作流步骤失败后只有 maxRetries 次简单重试。无 Agent 替换、无工作流修改、无子任务创建、无分支终止。Scheduler 只有事件触发和轮询，无决策权。",
+    "after_behavior": "Task → Planner → Scheduler → Agent Pool → Observation → Failure Analyzer → Scheduler。Scheduler 拥有最终决策权，支持 retry/replace_agent/modify_workflow/create_subtask/terminate_branch。失败分类（tool/workflow/knowledge/environment/communication），严重度评估，基于失败模式的智能决策。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:32:00Z",
+    "phase": "P2-2",
+    "file_changed": "src/lib/mcp-runtime.ts",
+    "change_type": "MODIFIED",
+    "change_description": "在 MCPRuntimeOptions 中添加 onObservation 和 onComplete 回调。MCP Runtime 在每次工具执行后调用 onObservation 将 Observation 报告给 Scheduler，在循环结束（成功/失败）时调用 onComplete 通知 Scheduler。添加 replyText 累积变量跟踪 Agent 回复。",
+    "reason": "MCP Runtime 需要将工具执行结果和任务完成状态报告给 Scheduler 控制平面，使 Scheduler 能够基于 Observation 做出决策。",
+    "before_behavior": "MCP Runtime 独立执行工具调用循环，不与任何控制平面通信。Observation 只记录在本地 Tracker 中，不影响后续决策。",
+    "after_behavior": "MCP Runtime 通过回调将每个 Observation 实时报告给 Scheduler。Scheduler 可以基于工具执行结果做出 retry/replace/modify 决策。任务完成时通知 Scheduler 更新任务状态。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:34:00Z",
+    "phase": "P2-3",
+    "file_changed": "src/lib/chat.ts",
+    "change_type": "MODIFIED",
+    "change_description": "在 createMCPRuntimeStream() 中集成 Scheduler：创建 ManagedTask，设置 onObservation 回调报告工具执行结果，设置 onComplete 回调通知任务完成/失败。使用闭包捕获 schedulerInstance 避免 ES 模块中的 require() 问题。",
+    "reason": "将 MCP Runtime 的执行与 Scheduler 控制平面连接，形成 Agent 执行 → Observation → Scheduler 决策的闭环。",
+    "before_behavior": "createMCPRuntimeStream() 只创建 MCP Runtime 流并返回，不与任何调度系统通信。",
+    "after_behavior": "createMCPRuntimeStream() 在创建 MCP Runtime 流之前，先在 Scheduler 中创建 ManagedTask，并通过回调将执行过程实时报告给 Scheduler。Scheduler 可以基于失败做出决策。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:36:00Z",
+    "phase": "P2-4",
+    "file_changed": "src/lib/scheduler.ts",
+    "change_type": "MODIFIED",
+    "change_description": "在 startScheduler() 中添加 initSchedulerIntegration() 调用，初始化 Scheduler 控制平面的 EventBus 事件订阅。订阅 TASK_BLOCKED 事件（工作流步骤失败）和 TASK_COMPLETED 事件（工作流完成）。",
+    "reason": "需要将 Scheduler 控制平面与现有的后台调度器集成，通过 EventBus 非侵入式地接收工作流失败事件。",
+    "before_behavior": "后台调度器只订阅 TASK_ASSIGNED、MESSAGE_MENTION、FILE_CHANGED 事件，通过轮询触发 autoRespond。工作流失败事件（TASK_BLOCKED）不被处理。",
+    "after_behavior": "后台调度器启动时同时初始化 Scheduler 控制平面。TASK_BLOCKED 事件触发 Scheduler 创建 ManagedTask 并报告失败 Observation，Scheduler 根据失败类型做出决策。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T15:38:00Z",
+    "phase": "P2-5",
+    "file_changed": "src/lib/scheduler-control.ts (event integration)",
+    "change_type": "NEW",
+    "change_description": "添加 initSchedulerIntegration() 函数 — 通过 EventBus 非侵入式集成。订阅 TASK_BLOCKED 事件：当工作流步骤失败时，创建 ManagedTask，构建失败 Observation，报告给 Scheduler 进行决策。订阅 TASK_COMPLETED 事件：记录工作流完成状态。",
+    "reason": "避免直接修改工作流引擎代码（callbacks.ts），通过事件订阅实现解耦集成。工作流引擎已经在步骤失败时发射 TASK_BLOCKED 事件，Scheduler 只需要订阅即可。",
+    "before_behavior": "工作流步骤失败时发射 TASK_BLOCKED 事件，但无系统组件处理该事件进行重规划。失败后只有简单的 maxRetries 重试或 onFailure 补偿步骤。",
+    "after_behavior": "TASK_BLOCKED 事件触发 Scheduler 创建 ManagedTask 并分析失败。Scheduler 根据失败类型（tool/workflow/knowledge/environment/communication）和严重度做出决策：retry、replace_agent、modify_workflow、create_subtask、terminate_branch 或 abort。",
+    "test_result": "待测试"
+  }
+]

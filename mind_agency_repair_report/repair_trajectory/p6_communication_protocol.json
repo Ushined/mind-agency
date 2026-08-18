@@ -1,0 +1,68 @@
+[
+  {
+    "timestamp": "2026-08-18T01:00:00Z",
+    "phase": "P6-1",
+    "file_changed": "src/lib/communication-protocol.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Structured Communication Protocol 模块 — 替代现有的 ad-hoc 自由文本通信。实现10种消息类型（REQUEST/RESPONSE/PROPOSAL/CRITIQUE/VERIFY/APPROVAL/REJECT/INFORM/DELEGATE/STATUS），4种优先级（critical/high/normal/low），4种投递模式（direct/broadcast/group/targeted）。消息包含结构化字段：sender/receiver/subject/content/metadata/conversationId/replyTo/correlationId/deadline/attachments。支持消息线程（conversationId + replyTo）、请求-响应关联（correlationId）、截止时间（deadline）。消息持久化到 .mind/messages/<id>.json，索引存储到 .mind/messages/index.json（conversation threading + agent inbox）。提供便捷发送函数（sendRequest/sendProposal/sendCritique/sendApproval/sendReject/broadcast/delegate）和格式化函数（formatMessageForPrompt/formatInboxForPrompt）。",
+    "reason": "架构分析发现 Agent 通信存在5个关键问题：1) 无消息类型（所有消息都是自由文本）；2) 无优先级（只有任务队列有优先级）；3) 无确认机制（fire-and-forget）；4) 无线程（扁平时序流）；5) 事件总线只服务 UI（Agent 无法订阅）。Benchmark 显示 Agent 间知识协作为 0%，没有 PROPOSAL/CRITIQUE/VERIFY 循环。需要结构化协议让 Agent 能程序化区分请求、提案、批评和批准。",
+    "before_behavior": "Agent 通过 group chat（.md 文件，只有 from/date 字段）和 email（.md 文件，只有 from/to/subject/date 字段）通信。所有消息都是自由文本，无类型、无优先级、无线程、无确认。Agent 无法程序化区分一个请求和一个通知，无法追踪对话线程，无法知道消息是否被处理。",
+    "after_behavior": "Agent 通过 CommunicationProtocol.send() 发送结构化消息，包含类型、优先级、线程ID、关联ID。消息持久化并索引，支持按 Agent/类型/优先级/状态/对话查询。接收方通过 getInbox() 获取按优先级排序的未读消息，通过 acknowledge() 确认处理，通过 reply() 创建线程化回复。便捷函数（sendRequest/sendProposal/sendCritique 等）简化常见通信模式。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:05:00Z",
+    "phase": "P6-2",
+    "file_changed": "src/lib/communication-protocol.ts (reply + acknowledge)",
+    "change_type": "NEW",
+    "change_description": "实现消息回复和确认机制。reply() 自动创建线程化回复：继承 conversationId，设置 replyTo 指向父消息，设置 correlationId 链接请求-响应对。回复类型自动推断（REQUEST→RESPONSE，其他→INFORM），可自定义。acknowledge() 标记消息为已确认，记录确认者和确认备注，触发 MESSAGE_ACKNOWLEDGED 事件。markRead()/markDelivered()/markProcessed() 提供完整的状态流转：sent → delivered → read → acknowledged → processed。",
+    "reason": "现有通信是 fire-and-forget，发送方不知道消息是否被接收和处理。需要确认机制和线程化回复来建立可靠的 Agent 间通信。",
+    "before_behavior": "消息写入文件后无法追踪状态。发送方不知道消息是否被接收、阅读或处理。回复无法关联到原始消息，对话上下文丢失。",
+    "after_behavior": "消息有完整的状态流转（sent→delivered→read→acknowledged→processed）。回复自动链接到父消息（replyTo）和对话（conversationId）。确认触发事件总线通知。发送方可通过查询消息状态了解处理进度。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:10:00Z",
+    "phase": "P6-3",
+    "file_changed": "src/lib/communication-protocol.ts (conversation management)",
+    "change_type": "NEW",
+    "change_description": "实现对话管理功能。getConversation() 按 conversationId 检索完整对话线程（所有相关消息按时间排序）。getConversationsForAgent() 返回 Agent 参与的所有对话。closeConversation() 关闭对话。对话自动跟踪参与者和最后活动时间。索引文件维护 conversation→messageIds 和 agent→messageIds 的映射，支持高效查询。",
+    "reason": "需要对话线程来组织相关的消息序列，让 Agent 能回顾完整的讨论上下文（'这个提案经过了几轮讨论？谁批评了？谁批准了？'）。",
+    "before_behavior": "消息是独立的，无对话概念。Agent 无法回顾一个讨论的完整线程，无法知道哪些消息属于同一个对话。",
+    "after_behavior": "消息通过 conversationId 组织为对话线程。getConversation() 返回完整对话历史，按时间排序。getConversationsForAgent() 返回 Agent 参与的所有对话。对话参与者自动跟踪。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:15:00Z",
+    "phase": "P6-4",
+    "file_changed": "src/lib/communication-protocol.ts (query + stats + pending)",
+    "change_type": "NEW",
+    "change_description": "实现消息查询、统计和待处理消息检索。queryMessages() 支持按类型/发送方/接收方/组/优先级/状态/对话ID/时间范围过滤。getStats() 返回通信统计（总数/按类型/按优先级/按状态/按Agent/活跃对话数/平均响应时间/确认率）。getPendingMessages() 返回未读消息，getUrgentMessages() 返回高优先级未处理消息，getExpiredMessages() 返回超时未处理的消息。formatMessageForPrompt() 和 formatInboxForPrompt() 将结构化消息格式化为 Agent 可读的提示词文本。",
+    "reason": "需要查询和统计能力用于监控、调试和 Agent 提示词注入。待处理/紧急/超时消息检索支持 auto-respond 集成和调度器优先级决策。",
+    "before_behavior": "无法查询历史消息，无通信统计，无法识别待处理或超时消息。Agent 提示词中不包含结构化消息内容。",
+    "after_behavior": "支持多维度消息查询和统计。待处理/紧急/超时消息可自动检索。Agent 提示词可注入格式化的收件箱内容（'[收件箱] (N 条未读消息)' + 每条消息的类型/发送方/主题/内容/截止时间）。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:20:00Z",
+    "phase": "P6-5",
+    "file_changed": "src/lib/event-bus.ts (EventType enum)",
+    "change_type": "MODIFIED",
+    "change_description": "在 EventType 枚举添加 MESSAGE_RECEIVED 和 MESSAGE_ACKNOWLEDGED 两个新事件类型。MESSAGE_RECEIVED 用于消息被接收/阅读时触发，MESSAGE_ACKNOWLEDGED 用于消息被确认处理时触发。VALID_EVENT_TYPES 自动从枚举值生成，无需额外修改。",
+    "reason": "通信协议需要在消息生命周期关键节点触发事件：发送（MESSAGE_SENT，已有）、确认（MESSAGE_ACKNOWLEDGED，新增）。这让事件总线订阅者能实时感知通信状态变化。",
+    "before_behavior": "EventType 只有 MESSAGE_SENT 和 MESSAGE_MENTION 两种消息相关事件，无接收和确认事件。",
+    "after_behavior": "EventType 新增 MESSAGE_RECEIVED 和 MESSAGE_ACKNOWLEDGED，覆盖消息生命周期的发送、接收、确认三个关键节点。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:25:00Z",
+    "phase": "P6-6",
+    "file_changed": "tests/communication-protocol.test.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Communication Protocol 单元测试 — 覆盖所有核心功能：send()（直连/广播/多目标/优先级/元数据/截止时间/持久化）、getMessage()（检索/不存在）、getInbox()（收件箱/排除自己/按类型/按优先级/优先级排序/限制）、acknowledge()（确认/备注/不存在）、状态流转（markRead/markDelivered/markProcessed）、reply()（线程化/关联ID/自定义类型/不存在/多轮对话）、Typed Senders（sendRequest/sendProposal/sendCritique/sendApproval/sendReject/broadcast/delegate）、对话管理（getConversation/getConversationsForAgent/参与者跟踪/不存在）、queryMessages()（按类型/发送方/优先级/状态/对话ID/限制）、统计（基本统计/空统计/活跃对话）、待处理/紧急/超时消息、格式化函数、单例、集成测试（完整请求-响应-确认周期 + 提案-批评-修改-批准周期）。共计 55+ 测试用例。",
+    "reason": "通信协议是多 Agent 协作的基础，需要全面的单元测试确保消息发送、回复、确认、查询和统计正确。",
+    "before_behavior": "无 Communication Protocol 测试。",
+    "after_behavior": "55+ 测试用例覆盖所有核心功能，包括完整通信周期集成测试和提案-批评-修改-批准多 Agent 协作场景测试。",
+    "test_result": "待测试（Node.js 未安装）"
+  }
+]

@@ -1,0 +1,1 @@
+{"model_calls":0,"tool_calls":0,"tool_success":false,"observation_received":false,"final_answer_correct":false,"tokens":0,"result":"NOT TESTED","blocking_issue":"Stage 1 Reviewer focused suite failed; acceptance protocol forbids live MCP testing."}

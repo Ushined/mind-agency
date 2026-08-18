@@ -27,6 +27,13 @@ const stats = { triggered: 0, dispatched: 0 };
 export function startScheduler(): void {
   console.log(`[scheduler] starting event-driven scheduler`);
 
+  // Initialize Scheduler Control Plane integration
+  import('./scheduler-control').then(({ initSchedulerIntegration }) => {
+    initSchedulerIntegration();
+  }).catch(e => {
+    console.error('[scheduler] Failed to init scheduler control plane:', e);
+  });
+
   // Subscribe to EventBus events
   import('./event-bus').then(({ getEventBus, EventType }) => {
     const bus = getEventBus();

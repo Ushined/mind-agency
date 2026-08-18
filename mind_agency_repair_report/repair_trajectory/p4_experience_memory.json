@@ -1,0 +1,68 @@
+[
+  {
+    "timestamp": "2026-08-17T23:45:00Z",
+    "phase": "P4-1",
+    "file_changed": "src/lib/experience-memory.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Experience Memory 模块 — Agent 从过去的失败和成功中学习。实现4种经验类型（failure/recovery/success/lesson），每条经验记录任务描述、Agent、工具、失败类型、根因、严重度、执行动作、结果、教训、标签。存储到 .mind/experiences/<id>.json。语义搜索复用 embedding.ts 的 BGE-small-zh + TF-IDF 双通道（与 memory.ts 相同模式），60% 语义 + 40% 关键词加权。提供高级检索 API（getRelevantExperiences/getExperienceContext），支持将经验格式化为系统提示词上下文。统计 API 包括按类型/Agent/失败类型/根因/结果分组统计和恢复率计算。",
+    "reason": "P3 的 Failure Analyzer 产生了结构化的失败分析数据，但这些数据只持久化到 .mind/failure-analysis/ 日志文件中，Agent 无法从过去的失败中学习。Benchmark 显示 self-correction rate = 0%，Agent 反复犯相同的错误。需要 Experience Memory 让 Agent 在执行前检索相关经验（'上次遇到类似情况怎么处理的？'），避免重复犯错。",
+    "before_behavior": "Agent 记忆系统只有三层（短期/长期/实体），长期记忆是通用的 key-value 存储（memory.ts），不区分失败经验和成功经验。Agent 执行前只通过 getMemoryContext 获取通用记忆，无法检索与当前任务相关的失败教训。Failure Analyzer 的分析结果只写入日志，不进入 Agent 可检索的记忆系统。",
+    "after_behavior": "Failure Analyzer → Experience Memory（记录失败经验）→ Scheduler dispatchTask（检索相关经验）→ Agent 执行（注入经验上下文到提示词）→ completeTask（记录恢复/成功经验）。Agent 执行前自动获得与当前任务相关的经验上下文（'上次搜索 API 超时时，retry_with_backoff 成功解决了问题'）。恢复率统计帮助识别哪些失败类型最难恢复。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:50:00Z",
+    "phase": "P4-2",
+    "file_changed": "src/lib/scheduler-control.ts (handleFailure + FailureRecord)",
+    "change_type": "MODIFIED",
+    "change_description": "在 handleFailure 方法中集成 Experience Memory — 在 Failure Analyzer 分析后，调用 extractFromFailureAnalysis() 将分析结果转化为 Experience 条目并记录。在 FailureRecord 接口添加 experienceId 字段，将失败记录与经验条目关联。经验条目包含失败类型、根因、严重度、建议动作、错误消息、工具名、重复次数等信息。自动为重复失败添加 'recurring' 标签。",
+    "reason": "需要将 Failure Analyzer 的分析结果转化为 Agent 可检索的经验，建立失败→经验→学习的闭环。",
+    "before_behavior": "handleFailure 调用 Failure Analyzer 获取分析结果，但分析结果只用于当次决策，不持久化为 Agent 可检索的经验。",
+    "after_behavior": "handleFailure 在 Failure Analyzer 分析后自动调用 extractFromFailureAnalysis()，将分析结果转化为 Experience 条目。FailureRecord 的 experienceId 字段关联到 Experience，后续恢复时可链接。重复失败自动标记 'recurring' 标签。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:55:00Z",
+    "phase": "P4-3",
+    "file_changed": "src/lib/scheduler-control.ts (dispatchTask)",
+    "change_type": "MODIFIED",
+    "change_description": "在 dispatchTask 方法中集成 Experience Memory 检索 — 在分发任务前，调用 getExperienceContext() 检索与任务描述相关的经验，将经验上下文注入到任务提示词中（enrichedPrompt = task.description + experienceContext）。经验上下文格式为 '[经验记忆] (共 N 条，检索自过去经验)'，包含失败类型/根因/教训/动作结果。最多注入 500 token 的经验上下文，避免提示词过长。",
+    "reason": "Agent 需要在执行任务前获得相关经验（'上次遇到类似情况怎么处理的？'），避免重复犯错。这是 Experience Memory 的核心价值——让 Agent 从过去的失败中学习。",
+    "before_behavior": "dispatchTask 直接将 task.description 作为提示词分发给 Agent，不注入任何经验上下文。Agent 对当前任务的历史经验一无所知。",
+    "after_behavior": "dispatchTask 在分发前调用 getExperienceContext() 检索相关经验，将经验上下文追加到任务描述后。Agent 收到的提示词包含 '[经验记忆]' 部分，列出过去类似任务的失败教训和成功方法。如果检索失败或无相关经验，回退到原始描述（不影响正常流程）。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:00:00Z",
+    "phase": "P4-4",
+    "file_changed": "src/lib/scheduler-control.ts (completeTask)",
+    "change_type": "MODIFIED",
+    "change_description": "在 completeTask 方法中集成 Experience Memory 记录 — 任务成功完成时自动记录经验：1) 如果任务之前有失败（failureHistory.length > 0），调用 recordRecovery() 记录恢复经验，链接到最后一次失败的 experienceId，恢复动作从决策历史中提取（如 'retry → replace_agent'）；2) 如果任务无失败直接成功，调用 recordSuccess() 记录成功经验。恢复经验的结果为 'succeeded'，包含结果摘要。",
+    "reason": "需要记录恢复策略是否成功，形成失败→恢复→结果的完整经验链。成功经验让 Agent 知道哪些方法有效，恢复经验让 Agent 知道哪些恢复策略能解决哪些问题。",
+    "before_behavior": "completeTask 只更新任务状态和释放 Agent，不记录任何经验。成功执行的策略和恢复过程都丢失了。",
+    "after_behavior": "completeTask 自动记录经验：有失败历史的任务记录 recovery 经验（链接到失败经验，包含恢复动作和结果），无失败的任务记录 success 经验。形成 failure → recovery → outcome 的完整经验链，后续 Agent 可检索到'上次遇到 API 超时，retry_with_backoff 成功解决了'这样的经验。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:05:00Z",
+    "phase": "P4-5",
+    "file_changed": "src/lib/scheduler-control.ts (stats methods)",
+    "change_type": "MODIFIED",
+    "change_description": "在 SchedulerControl 类添加 getExperienceStats() 和 getRelevantExperiences() 方法，通过动态 require 委托给 experience-memory 模块。getExperienceStats() 返回经验统计（总数/按类型/按Agent/按失败类型/按根因/按结果/最近经验数）。getRelevantExperiences() 返回与任务描述相关的经验列表。与 P3 的 getFailureStats() 和 getRecentFailures() 形成完整的监控 API。",
+    "reason": "需要在 Scheduler 层面暴露 Experience Memory 的统计和检索能力，用于监控、调试和 API 暴露。",
+    "before_behavior": "SchedulerControl 只暴露 getFailureStats() 和 getRecentFailures()（P3 添加），无 Experience Memory 查询接口。",
+    "after_behavior": "SchedulerControl 额外暴露 getExperienceStats()（经验统计）和 getRelevantExperiences()（相关经验检索），通过动态 require 调用 experience-memory 模块，避免循环依赖。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:10:00Z",
+    "phase": "P4-6",
+    "file_changed": "tests/experience-memory.test.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Experience Memory 单元测试 — 覆盖所有核心功能：recordExperience（自动ID/自定义ID/默认标签）、getExperience（检索/空结果）、updateExperience（更新/保留ID/不存在）、deleteExperience（删除/不存在）、listExperiences（排序/按Agent/类型/失败类型/根因过滤）、searchExperiences（语义搜索/按Agent/类型过滤/无结果）、getRelevantExperiences（相关经验检索）、getExperienceContext（格式化上下文/空结果/Token限制）、extractFromFailureAnalysis（分析转化/重复标签）、recordRecovery（成功/部分/失败/不存在）、recordSuccess、recordLesson、getStats（统计/空统计）、Query Helpers（按Agent/失败类型/根因）、getFailureRecoveryRate（恢复率/按根因/零失败）、ExperienceMemory 单例。共计 40+ 测试用例。",
+    "reason": "Experience Memory 是 Agent 学习能力的核心，需要全面的单元测试确保记录、检索、统计和 Failure Analyzer 集成正确。",
+    "before_behavior": "无 Experience Memory 测试。",
+    "after_behavior": "40+ 测试用例覆盖所有核心功能，包括与 Failure Analyzer 的集成测试和恢复率计算测试。每个测试使用独立的 .test-data 目录，beforeEach/afterEach 清理经验文件避免交叉污染。",
+    "test_result": "待测试（Node.js 未安装）"
+  }
+]

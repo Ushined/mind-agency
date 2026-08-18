@@ -1,0 +1,68 @@
+[
+  {
+    "timestamp": "2026-08-17T23:10:00Z",
+    "phase": "P3-1",
+    "file_changed": "src/lib/failure-analyzer.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Failure Analyzer 模块 — 所有失败必须经过 Failure Analyzer 深度分析后才能进入 Memory。实现基于正则模式的失败分类系统：5种失败类型（tool_failure, planning_failure, knowledge_failure, environment_failure, communication_failure），26种根因（api_unavailable, wrong_parameter, permission_denied, rate_limited, resource_exhausted, missing_dependency, invalid_workflow, planning_timeout, empty_output, no_relevant_docs, insufficient_context, embedding_failure, runtime_error, file_system_error, network_failure, config_error, agent_not_found, agent_busy, message_delivery_failed, consensus_rejected, communication_timeout 等），严重度评估（low/medium/high/critical），修复成本评估（low/medium/high），影响分析，建议动作映射（28种根因→7种调度动作），以及失败历史追踪和相似失败检测。",
+    "reason": "P2 的 Scheduler 控制平面只有简单的 classifyFailure() 和 assessSeverity() 启发式方法，无法精确识别失败根因。Benchmark 显示 tool call failure rate = 41%, planning failure rate = 33%，但系统无法区分 'API 超时' 和 '参数错误' 这两种完全不同的失败类型，导致对所有失败都使用相同的重试策略。需要深度失败分析来驱动精确的恢复决策。",
+    "before_behavior": "Scheduler 使用 classifyFailure() 基于关键词匹配将失败分为 6 类（environment/permission/tool/workflow/communication/knowledge/execution），使用 assessSeverity() 基于 retryCount 和 priority 评估严重度。分类粗糙，无法区分同一类型下的不同根因（如 'API 超时' vs 'API 拒绝连接' 都被归为 environment_failure）。",
+    "after_behavior": "Observation → Failure Analyzer → { failure_type, root_cause, severity, impact, repair_cost, suggested_action, details } → Scheduler。Failure Analyzer 使用 26 个正则模式精确匹配根因，跟踪失败历史实现严重度升级（3次相似失败 low→medium，5次 medium→high），提供 28 种根因到 7 种调度动作的映射，支持相似失败检测和统计分析。分析结果持久化到 .mind/failure-analysis/ 目录。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:15:00Z",
+    "phase": "P3-2",
+    "file_changed": "src/lib/scheduler-control.ts (handleFailure)",
+    "change_type": "MODIFIED",
+    "change_description": "修复 handleFailure() 方法 — 正确集成 Failure Analyzer。1) 调用 getFailureAnalyzer().analyze() 获取深度分析结果；2) 调用 getFailureAnalyzer().getSuggestedAction(analysis) 获取正确的调度动作建议（修复了原来直接使用 analysis.suggested_action 的 bug — suggested_action 是 'retry_with_backoff' 这样的详细动作描述，不是 SchedulerAction 值如 'retry'）；3) 将完整 analysis 对象传递给 decideAction() 用于精确决策；4) 在 FailureRecord 中使用 analysis 的 failure_type/root_cause/severity 替代旧的启发式方法。",
+    "reason": "P2 中的 handleFailure 虽然调用了 Failure Analyzer，但存在两个关键 bug：1) decideAction 签名只接受 2 个参数，第三个参数 suggestedAction 被完全忽略；2) 传递的 analysis.suggested_action 是详细动作描述（如 'retry_with_backoff'），不是 SchedulerAction 值（如 'retry'），导致即使参数被接收也无法正确匹配 switch case。",
+    "before_behavior": "handleFailure 调用 getFailureAnalyzer().analyze() 获取分析结果，但将 analysis.suggested_action（如 'retry_with_backoff'）直接传给 decideAction 的第三个参数，而 decideAction 签名不接受第三个参数。decideAction 完全忽略 Failure Analyzer 的分析结果，回退到旧的启发式逻辑。Failure Analyzer 的分析形同虚设。",
+    "after_behavior": "handleFailure 调用 getFailureAnalyzer().analyze() 获取分析结果，再调用 getSuggestedAction(analysis) 获取正确的 SchedulerAction（如 'retry'）。将 suggestedAction 和完整 analysis 对象传递给增强后的 decideAction()。FailureRecord 的 failureType/rootCause/severity 字段优先使用 analysis 的结果，仅在 Failure Analyzer 不可用时回退到启发式方法。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:20:00Z",
+    "phase": "P3-3",
+    "file_changed": "src/lib/scheduler-control.ts (decideAction)",
+    "change_type": "MODIFIED",
+    "change_description": "增强 decideAction() 方法 — 基于 Failure Analyzer 的分析结果做精确决策，包含三级升级逻辑。方法签名从 (task, failure) 扩展为 (task, failure, suggestedAction?, analysis?)。决策优先级：1) Critical 严重度或达到最大重试次数 → 始终 abort；2) 使用 Failure Analyzer 的 suggestedAction 作为主要决策输入，包含升级规则（Rule 1: 3+相似失败 retry→replace_agent/modify_workflow；Rule 2: 5+相似失败→abort/modify_workflow；Rule 3: 高修复成本+高严重度→abort）；3) 回退到启发式逻辑（当 Failure Analyzer 不可用时）。每种决策动作的 reason 字段包含详细的 Failure Analyzer 分析上下文。",
+    "reason": "旧的 decideAction 只有简单的启发式逻辑：critical/maxRetries→abort，agent 3次失败→replace，workflow_failure→modify，knowledge_failure→create_subtask，其他→retry。无法基于具体根因做决策（如 'API 超时' 和 '参数错误' 都走 retry），也没有升级机制（相同失败反复出现时不会升级策略）。",
+    "before_behavior": "decideAction(task, failure) — 4个固定规则：1) critical/maxRetries→abort；2) agent failureCount>=3→replace_agent；3) workflow_failure→modify_workflow；4) knowledge_failure→create_subtask；5) default→retry。所有 retry 都是 'Retry after {type}: {cause}'，无升级机制。",
+    "after_behavior": "decideAction(task, failure, suggestedAction, analysis) — 三级决策：1) 始终 abort critical/maxRetries；2) 基于 Failure Analyzer 的 suggestedAction 做决策，包含升级规则（3+相似失败从 retry 升级到 replace_agent/modify_workflow，5+相似失败升级到 abort/modify_workflow，高成本+高严重度升级到 abort）；3) 回退到启发式逻辑。每个决策的 reason 包含 failure_type/root_cause/severity/repair_cost/similar_past_failures 等分析上下文，便于审计和调试。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:25:00Z",
+    "phase": "P3-4",
+    "file_changed": "src/lib/scheduler-control.ts (types + stats)",
+    "change_type": "MODIFIED",
+    "change_description": "添加 FailureAnalysisSummary 类型定义 — 在 scheduler-control.ts 中定义与 FailureAnalyzer 的 FailureAnalysis 接口匹配的类型，用于 decideAction 的参数类型标注。添加 getFailureStats() 和 getRecentFailures() 方法到 SchedulerControl 类，通过动态 require 委托给 FailureAnalyzer，提供失败统计和最近失败查询能力。",
+    "reason": "decideAction 需要类型安全的参数来接收 Failure Analyzer 的分析结果。同时需要在 Scheduler 层面暴露失败统计信息，用于监控和调试。",
+    "before_behavior": "SchedulerControl 没有暴露 Failure Analyzer 的统计信息。decideAction 使用 any 类型接收分析结果（如果接收的话）。",
+    "after_behavior": "FailureAnalysisSummary 类型定义了 failure_type/root_cause/severity/impact/repair_cost/suggested_action/details 字段。getFailureStats() 返回失败统计（总数/按类型/按根因/按严重度/重复失败）。getRecentFailures(limit) 返回最近的失败分析记录。所有方法通过动态 require 调用 FailureAnalyzer，避免循环依赖。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-17T23:30:00Z",
+    "phase": "P3-5",
+    "file_changed": "tests/failure-analyzer.test.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Failure Analyzer 单元测试 — 覆盖所有 5 种失败类型的模式匹配（tool/planning/knowledge/environment/communication），26 种根因识别，严重度升级逻辑（low→medium@3次，medium→high@5次），getSuggestedAction 映射（17个测试用例覆盖所有 7 种调度动作），影响评估，统计分析（总数/按类型/按根因/按严重度/重复失败），findSimilar 相似失败检测，回退推断（从工具名推断失败类型），详情字段验证（错误消息截断/工具名/Agent/匹配模式），修复成本评估，单例模式，持久化。共计 50+ 测试用例。",
+    "reason": "Failure Analyzer 是 Scheduler 决策的核心依赖，需要全面的单元测试确保模式匹配准确、升级逻辑正确、建议动作映射无误。",
+    "before_behavior": "无 Failure Analyzer 测试。",
+    "after_behavior": "50+ 测试用例覆盖：5 种失败类型 × 多种根因的模式匹配、严重度升级（3次/5次阈值）、17 个 getSuggestedAction 映射用例、统计分析、相似失败检测、回退推断、详情字段、修复成本、单例、持久化。",
+    "test_result": "待测试（Node.js 未安装）"
+  },
+  {
+    "timestamp": "2026-08-17T23:35:00Z",
+    "phase": "P3-6",
+    "file_changed": "tests/scheduler-control.test.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Scheduler Control Plane 集成测试 — 验证 Scheduler 与 Failure Analyzer 的集成。覆盖：任务生命周期管理（创建/分发/完成），handleFailure→Failure Analyzer 集成（验证分析结果驱动决策），5 种决策动作测试（retry for rate_limited/timeout, replace_agent for permission_denied/tool_unavailable, modify_workflow for missing_dependency/invalid_workflow, create_subtask for no_relevant_docs/insufficient_context, abort for resource_exhausted/config_error/runtime_error/max_retries），升级逻辑（3+相似失败 retry→replace_agent，高修复成本+高严重度→abort），失败统计，Agent Pool 管理，分支管理，调度器统计，决策日志，任务完成。共计 30+ 测试用例。",
+    "reason": "需要验证 P2 的 Scheduler Control 与 P3 的 Failure Analyzer 正确集成，特别是 decideAction 是否真正使用了 Failure Analyzer 的分析结果，升级逻辑是否按预期工作。",
+    "before_behavior": "无 Scheduler Control 集成测试。现有的 scheduler.test.ts 只测试了旧的后台调度器（startScheduler/stopScheduler/markAgentActive）。",
+    "after_behavior": "30+ 集成测试覆盖：任务生命周期、handleFailure 集成、5 种决策动作、升级逻辑、失败统计、Agent Pool、分支管理、调度器统计、决策日志、任务完成。每个决策动作测试验证 reason 字段包含 'Failure Analyzer' 前缀，确认使用了分析结果而非启发式方法。",
+    "test_result": "待测试（Node.js 未安装）"
+  }
+]

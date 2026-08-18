@@ -1,0 +1,57 @@
+[
+  {
+    "timestamp": "2026-08-18T01:30:00Z",
+    "phase": "P7-1",
+    "file_changed": "src/lib/rag.ts (enhanced module loading)",
+    "change_type": "MODIFIED",
+    "change_description": "在 rag.ts 顶部添加动态模块加载机制 — loadEnhancedModules() 异步加载 bm25-index 和 rag-eval 模块，获取 bm25Index 单例和 reciprocalRankFusion 函数。使用动态 import 避免循环依赖和可选模块加载失败。模块不可用时标记 bm25Index=false，回退到现有的 inline hybrid 搜索。模块只加载一次（缓存）。",
+    "reason": "需要将现有的独立 BM25 索引（bm25-index.ts）和 RRF 融合算法（rag-eval.ts）接入主搜索管道，但不能破坏现有功能。动态加载确保模块不可用时优雅降级。",
+    "before_behavior": "rag.ts 只使用自己的 inline BM25 实现（hybridScore 函数），不引用 bm25-index.ts 或 rag-eval.ts。这两个模块完全独立，从未被主搜索管道调用。",
+    "after_behavior": "rag.ts 在搜索时动态加载 bm25-index 和 rag-eval 模块。如果加载成功，使用持久化 BM25 索引和 RRF 融合；如果失败，回退到 inline hybrid 搜索（完全向后兼容）。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:35:00Z",
+    "phase": "P7-2",
+    "file_changed": "src/lib/rag.ts (search function — BM25+RRF fusion)",
+    "change_type": "MODIFIED",
+    "change_description": "重构 search() 函数的混合评分部分 — 添加三级降级策略：1) 如果 BM25 索引可用且有文档（totalDocs > 0），执行完整 BM25+RRF 融合：向量搜索结果（topK*2）+ BM25 全语料搜索（topK*2）→ reciprocalRankFusion 合并排名 → 映射回 RAGResult[]（包含 scoreBreakdown: bm25/neural/fused）。2) 如果 BM25 索引为空，回退到 inline hybrid（现有 hybridScore 函数）。3) 如果增强模块不可用，回退到 inline hybrid。所有降级路径都有日志记录。RRF 参数 k=60（标准值）。",
+    "reason": "现有 inline BM25 只在向量搜索已检索的结果上计算 BM25 分数，无法发现向量搜索遗漏的文档。需要全语料 BM25 搜索 + RRF 融合来提高召回率。RRF 是信息检索中成熟的排名融合方法，比简单的分数加权更鲁棒。",
+    "before_behavior": "search() 的混合评分只使用 hybridScore() 函数，在向量搜索结果（topK*2）上计算 inline BM25 分数，然后 0.4*BM25 + 0.6*neural 加权融合。BM25 无法发现向量搜索遗漏的文档。",
+    "after_behavior": "search() 优先使用持久化 BM25 索引进行全语料搜索，通过 RRF 融合向量搜索和 BM25 搜索的排名。融合后的结果包含 scoreBreakdown（bm25/neural/fused 三维分数）。三级降级确保向后兼容：BM25+RRF → inline hybrid → 纯向量搜索。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:40:00Z",
+    "phase": "P7-3",
+    "file_changed": "src/lib/rag.ts (indexDocument — BM25 indexing)",
+    "change_type": "MODIFIED",
+    "change_description": "在 indexDocument() 函数中添加 BM25 索引写入 — 在 LanceDB 写入后，对每个文档块调用 bm25Index.addDocument(chunkId, chunkText)。先删除旧块（removeDocument）再添加新块，支持重新索引。最后调用 bm25Index.save() 持久化到磁盘。失败时只记录警告，不影响 LanceDB 索引。",
+    "reason": "BM25 索引需要在文档索引时同步更新，否则 BM25 搜索无法找到新索引的文档。每次 indexDocument 调用时同步更新 BM25 索引确保一致性。",
+    "before_behavior": "indexDocument() 只写入 LanceDB 向量存储，不更新 BM25 索引。bm25-index.ts 的单例虽然存在但从未被填充，getStats().totalDocs 始终为 0。",
+    "after_behavior": "indexDocument() 在写入 LanceDB 后，自动将每个块添加到 BM25 索引并持久化。重新索引时先删除旧块再添加新块。BM25 索引与 LanceDB 保持同步。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:45:00Z",
+    "phase": "P7-4",
+    "file_changed": "src/lib/rag.ts (deleteDocument — BM25 cleanup)",
+    "change_type": "MODIFIED",
+    "change_description": "在 deleteDocument() 函数中添加 BM25 索引清理 — 在 LanceDB 删除后，遍历文档的所有可能块 ID（chunk_0 到 chunk_99）并从 BM25 索引中删除。调用 bm25Index.save() 持久化。失败时只记录警告。",
+    "reason": "文档删除时需要同步清理 BM25 索引，否则 BM25 搜索会返回已删除文档的 ID（幽灵结果）。",
+    "before_behavior": "deleteDocument() 只从 LanceDB 删除，不清理 BM25 索引。但由于 BM25 索引从未被填充（P7-3 之前），这不是问题。P7-3 之后如果不同步清理，会产生不一致。",
+    "after_behavior": "deleteDocument() 在 LanceDB 删除后，自动从 BM25 索引删除所有相关块并持久化。BM25 索引与 LanceDB 保持一致。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T01:50:00Z",
+    "phase": "P7-5",
+    "file_changed": "src/lib/rag.ts (rebuildBM25Index + getBM25Stats)",
+    "change_type": "NEW",
+    "change_description": "新增两个 BM25 管理函数：1) rebuildBM25Index() — 从 LanceDB 读取所有文档，重建 BM25 索引。用于将现有 LanceDB 数据迁移到 BM25+RRF 管道，无需从源文件重新索引。清空 BM25 索引 → 读取 LanceDB 所有行 → 逐条添加到 BM25 → 持久化。2) getBM25Stats() — 返回 BM25 索引统计（totalDocs/totalTerms/avgDocLength），用于监控和调试。",
+    "reason": "需要提供从现有 LanceDB 数据构建 BM25 索引的能力，避免全量重新索引。rebuildBM25Index 是一次性迁移操作，之后新索引的文档会自动同步到 BM25 索引（P7-3）。getBM25Stats 用于验证 BM25 索引是否正确填充。",
+    "before_behavior": "无 BM25 索引管理函数。BM25 索引状态不可见，无法从现有数据构建。",
+    "after_behavior": "rebuildBM25Index() 从 LanceDB 全量构建 BM25 索引。getBM25Stats() 返回索引统计。API 路由可暴露这些函数供管理员调用。",
+    "test_result": "待测试"
+  }
+]

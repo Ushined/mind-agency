@@ -16,6 +16,25 @@ import { MIND_DIR, AGENTS_DIR, GROUPS_DIR } from './data-dir';
 import { createLogger } from '@/lib/logger';
 import type { Connection, Table } from '@lancedb/lancedb';
 
+// ── P7: BM25 + RRF Integration ──
+// Dynamic imports to avoid circular dependencies and optional module loading
+let bm25Index: any = null;
+let reciprocalRankFusion: any = null;
+
+async function loadEnhancedModules(): Promise<void> {
+  if (bm25Index !== null) return;
+  try {
+    const bm25Module = await import('./bm25-index');
+    bm25Index = bm25Module.bm25Index;
+    const evalModule = await import('./rag-eval');
+    reciprocalRankFusion = evalModule.reciprocalRankFusion;
+    log.info('BM25 + RRF modules loaded for enhanced hybrid search');
+  } catch (e) {
+    log.warn('BM25/RRF modules not available, falling back to inline hybrid:', e);
+    bm25Index = false; // mark as unavailable
+  }
+}
+
 const log = createLogger('rag');
 
 // ── Types ────────────────────────────────────────────────
@@ -508,6 +527,26 @@ export async function indexDocument(doc: RAGDocument): Promise<void> {
     await tbl.add(records);
   }
 
+  // ── P7: Also index to persistent BM25 index ──
+  try {
+    await loadEnhancedModules();
+    if (bm25Index) {
+      // Remove old chunks of this document first (re-indexing)
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkId = `${doc.id}_chunk_${i}`;
+        bm25Index.removeDocument(chunkId);
+      }
+      // Add new chunks to BM25 index
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkId = `${doc.id}_chunk_${i}`;
+        bm25Index.addDocument(chunkId, chunks[i]);
+      }
+      bm25Index.save();
+    }
+  } catch (e) {
+    log.warn(`BM25 indexing failed for ${doc.id}:`, e);
+  }
+
   log.info(`Indexed document ${doc.id} (${records.length} chunks, ${dedupedCount} deduped)`);
 }
 
@@ -540,6 +579,23 @@ export async function deleteDocument(docId: string): Promise<void> {
 
   // Delete all chunks of this document
   await tbl.delete(`id LIKE '${escapeLike(docId)}_chunk_%'`);
+
+  // ── P7: Also remove from persistent BM25 index ──
+  try {
+    await loadEnhancedModules();
+    if (bm25Index) {
+      const stats = bm25Index.getStats();
+      // Remove all chunks of this document from BM25 index
+      // We try chunk indices 0-99 (should cover most documents)
+      for (let i = 0; i < 100; i++) {
+        const chunkId = `${docId}_chunk_${i}`;
+        bm25Index.removeDocument(chunkId);
+      }
+      bm25Index.save();
+    }
+  } catch (e) {
+    log.warn(`BM25 deletion failed for ${docId}:`, e);
+  }
 
   log.info(`Deleted document ${docId}`);
 }
@@ -604,9 +660,74 @@ export async function search(
     score: 1 - (row._distance || 0), // Convert distance to similarity
   }));
 
-  // ── Hybrid scoring: BM25 + Neural fusion ──
+  // ── P7: Enhanced Hybrid scoring with persistent BM25 + RRF ──
   if (hybrid && ragResults.length > 0) {
-    ragResults = hybridScore(query, ragResults);
+    // Try enhanced BM25+RRF pipeline first
+    await loadEnhancedModules();
+
+    if (bm25Index && reciprocalRankFusion) {
+      try {
+        const bm25Stats = bm25Index.getStats();
+        if (bm25Stats.totalDocs > 0) {
+          // ── Full-corpus BM25 search ──
+          const bm25Results = bm25Index.search(query, topK * 2);
+
+          if (bm25Results.length > 0) {
+            // ── RRF fusion: combine vector + BM25 ranked lists ──
+            const vectorList = ragResults.map(r => ({ id: r.document.id, score: r.score }));
+            const bm25List = bm25Results.map((r: any) => ({ id: r.docId, score: r.score }));
+            const fused = reciprocalRankFusion([vectorList, bm25List], 60, topK * 2);
+
+            // Build a lookup of vector results by doc ID for content
+            const vectorByDocId = new Map(ragResults.map(r => [r.document.id, r]));
+
+            // Map fused results back to RAGResult[]
+            const fusedResults: RAGResult[] = [];
+            for (const f of fused) {
+              const vectorResult = vectorByDocId.get(f.id);
+              if (vectorResult) {
+                // Result exists in both vector and BM25 → use content from vector
+                fusedResults.push({
+                  ...vectorResult,
+                  score: f.score,
+                  scoreBreakdown: {
+                    bm25: bm25List.find((b: any) => b.id === f.id)?.score || 0,
+                    neural: vectorResult.score,
+                    fused: f.score,
+                  },
+                });
+              } else {
+                // BM25-only result → try to fetch content from LanceDB
+                // For now, skip BM25-only results that don't overlap with vector search
+                // (content retrieval by ID would require additional LanceDB query)
+                // This is a known limitation — future improvement: fetch content by docId
+              }
+            }
+
+            if (fusedResults.length > 0) {
+              ragResults = fusedResults;
+              log.info(`BM25+RRF fusion: ${fusedResults.length} results ` +
+                `(vector: ${vectorList.length}, bm25: ${bm25List.length})`);
+            } else {
+              // Fallback to inline hybrid if fusion produced no results
+              ragResults = hybridScore(query, ragResults);
+            }
+          } else {
+            // BM25 returned no results → use inline hybrid
+            ragResults = hybridScore(query, ragResults);
+          }
+        } else {
+          // BM25 index empty → use inline hybrid (backward compatible)
+          ragResults = hybridScore(query, ragResults);
+        }
+      } catch (e) {
+        log.warn('BM25+RRF fusion failed, falling back to inline hybrid:', e);
+        ragResults = hybridScore(query, ragResults);
+      }
+    } else {
+      // Enhanced modules not available → use inline hybrid
+      ragResults = hybridScore(query, ragResults);
+    }
   }
 
   // Trim to topK after fusion
@@ -1114,4 +1235,60 @@ export async function getCollectionStats(): Promise<{
     sources,
     simHashEntries: simHashIndex.size,
   };
+}
+
+// ── P7: BM25 Index Management ────────────────────────────
+
+/**
+ * Rebuilds the persistent BM25 index from existing LanceDB vector data.
+ *
+ * Reads all documents from LanceDB, adds them to the BM25 index,
+ * and persists the index to disk. This is useful for migrating existing
+ * indexes to use BM25+RRF without re-indexing from source files.
+ *
+ * @returns The number of documents indexed in the BM25 index.
+ */
+export async function rebuildBM25Index(): Promise<number> {
+  await loadEnhancedModules();
+  if (!bm25Index) {
+    log.warn('BM25 index not available, cannot rebuild');
+    return 0;
+  }
+
+  const tbl = await getTable();
+  const allRows = await tbl.query().limit(100000).toArray();
+
+  bm25Index.clear();
+
+  for (const row of allRows) {
+    const docId = row.id as string;
+    const content = row.content as string;
+    if (docId && content) {
+      bm25Index.addDocument(docId, content);
+    }
+  }
+
+  bm25Index.save();
+  const stats = bm25Index.getStats();
+  log.info(`BM25 index rebuilt: ${stats.totalDocs} documents, ${stats.totalTerms} terms`);
+  return stats.totalDocs;
+}
+
+/**
+ * Returns BM25 index statistics.
+ *
+ * @returns BM25 index stats (totalDocs, totalTerms, avgDocLength) or null if unavailable.
+ */
+export async function getBM25Stats(): Promise<{
+  totalDocs: number;
+  totalTerms: number;
+  avgDocLength: number;
+} | null> {
+  await loadEnhancedModules();
+  if (!bm25Index) return null;
+  try {
+    return bm25Index.getStats();
+  } catch {
+    return null;
+  }
 }

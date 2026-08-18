@@ -1,0 +1,90 @@
+[
+  {
+    "timestamp": "2026-08-18T00:15:00Z",
+    "phase": "P5-1",
+    "file_changed": "src/lib/reviewer.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Reviewer 模块 — Agent 输出质量门控系统。实现3种审查策略：1) rule_based（规则检查：占位符检测、长度检查、禁止短语/模式检测、必需关键词检查、格式验证 JSON/Markdown/Code）；2) scoring（多维评分：完整性/清晰度/可操作性/相关性，每维25分共100分）；3) comprehensive（规则+评分组合）。支持自定义审查标准（customCriteria）。审查结果持久化到 .mind/reviews/<id>.json。提供反馈生成和改进建议生成。便捷函数 quickReview（快速规则检查）和 deepReview（深度综合审查，minScore=70）。",
+    "reason": "Benchmark 显示 Agent 输出质量不稳定：占位符回复（'Agent acknowledged task'）、空回复、禁止内容（'As an AI language model'）通过 completeTask 直接标记为完成，无质量门控。需要 Reviewer 在任务标记完成前审查输出，拒绝低质量输出并触发返工。",
+    "before_behavior": "completeTask 直接将 Agent 输出标记为完成，不审查输出质量。占位符回复、空回复、禁止内容等低质量输出直接通过，进入下游任务和最终结果。",
+    "after_behavior": "completeTask 在标记完成前调用 Reviewer.review()，根据审查结果决定：approved → 标记完成；needs_revision/rejected → 触发返工（注入审查反馈到提示词）；审查轮次耗尽 → 标记失败。每次审查结果持久化，支持统计分析和经验记录。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:20:00Z",
+    "phase": "P5-2",
+    "file_changed": "src/lib/scheduler-control.ts (ManagedTask + ReviewRecord types)",
+    "change_type": "MODIFIED",
+    "change_description": "在 ManagedTask 接口添加审查相关字段：reviewHistory（ReviewRecord[]，记录所有审查历史）、maxReviewRounds（最大返工轮次，默认2）、reviewConfig（可选的 per-task 审查配置）。新增 ReviewRecord 接口（id/verdict/score/strategy/feedback/suggestions/reviewRound/timestamp）。在 createTask 方法中初始化这些字段，支持通过参数自定义 maxReviewRounds 和 reviewConfig。",
+    "reason": "需要在任务级别跟踪审查历史和配置返工轮次限制，避免无限返工循环。",
+    "before_behavior": "ManagedTask 只有 retryCount/maxRetries 用于失败重试，无审查相关字段。任务完成后无法追溯审查历史。",
+    "after_behavior": "ManagedTask 包含 reviewHistory（完整审查记录）、maxReviewRounds（返工限制）、reviewConfig（自定义审查配置）。createTask 支持通过参数设置这些值，默认 maxReviewRounds=2。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:25:00Z",
+    "phase": "P5-3",
+    "file_changed": "src/lib/scheduler-control.ts (completeTask quality gate)",
+    "change_type": "MODIFIED",
+    "change_description": "重构 completeTask 方法，添加 Reviewer 质量门控。新流程：1) 计算 reviewRound（reviewHistory.length + 1）；2) 调用 Reviewer.review() 审查输出；3) 将审查结果存入 task.reviewHistory；4) 根据 verdict 路由：approved → markTaskCompleted()；needs_revision/rejected + reviewRound < maxReviewRounds → triggerRework()；needs_revision/rejected + 轮次耗尽 → markTaskFailedByReview()。Reviewer 出错时 fail-open（跳过审查直接完成）。提取 markTaskCompleted() 为独立私有方法，包含原有的状态更新、队列完成、经验记录、父任务恢复逻辑。",
+    "reason": "在任务完成前添加质量门控，确保只有通过审查的输出才被标记为完成。低质量输出触发返工，返工轮次耗尽则标记失败。这是 Reviewer 的核心集成点。",
+    "before_behavior": "completeTask 直接更新任务状态为 completed，更新 Agent 状态为 idle，在任务队列中标记完成，记录经验。无任何质量检查。",
+    "after_behavior": "completeTask 首先调用 Reviewer.review() 审查输出。approved → markTaskCompleted()（原有逻辑）；rejected/needs_revision → triggerRework()（注入审查反馈重新分发）或 markTaskFailedByReview()（轮次耗尽）。审查历史记录在 task.reviewHistory 中。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:30:00Z",
+    "phase": "P5-4",
+    "file_changed": "src/lib/scheduler-control.ts (triggerRework method)",
+    "change_type": "NEW",
+    "change_description": "新增 triggerRework() 私有方法 — 审查未通过时触发返工。构建返工提示词：原始任务描述 + 审查反馈（结果/评分/问题详情）+ 改进建议列表 + 重新完成指令。更新任务状态为 replanning → 重新分发到任务队列（enqueueTask）→ 状态更新为 scheduled。记录 modify_workflow 决策（包含审查反馈和评分）。注入审查反馈让 Agent 看到具体问题和改进方向，而不是盲目重试。",
+    "reason": "审查未通过时需要让 Agent 知道具体问题并重新执行，而不是直接失败。返工提示词包含审查反馈和建议，让 Agent 有针对性地改进。",
+    "before_behavior": "无返工机制。任务输出质量不达标时直接标记为完成（因为没有审查）或直接失败（因为没有中间状态）。",
+    "after_behavior": "审查未通过时自动触发返工：构建包含审查反馈的提示词，重新分发任务到 Agent。Agent 收到的提示词包含【审查反馈】部分，列出评分、问题和改进建议。状态流转：scheduled → replanning → scheduled（返工）。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:35:00Z",
+    "phase": "P5-5",
+    "file_changed": "src/lib/scheduler-control.ts (markTaskFailedByReview method)",
+    "change_type": "NEW",
+    "change_description": "新增 markTaskFailedByReview() 私有方法 — 审查轮次耗尽时标记任务失败。更新状态为 failed，在任务队列中标记 failed 状态，释放 Agent。记录失败经验到 Experience Memory（recordLesson，标签包含 'review_exhausted' 和 'failure'）。发送 TASK_BLOCKED 事件到 EventBus（包含审查评分和裁决信息）。",
+    "reason": "返工轮次耗尽后需要正式标记任务失败，释放 Agent 资源，通知下游系统，并记录失败教训供未来学习。",
+    "before_behavior": "无审查失败处理。任务质量不达标时无明确失败路径。",
+    "after_behavior": "审查轮次耗尽后：任务状态 → failed，Agent → idle，任务队列 → failed，记录失败教训到 Experience Memory，发送 TASK_BLOCKED 事件。下游系统可通过事件感知任务因质量问题失败。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:40:00Z",
+    "phase": "P5-6",
+    "file_changed": "src/lib/scheduler-control.ts (Experience Memory integration)",
+    "change_type": "MODIFIED",
+    "change_description": "在3个审查相关方法中集成 Experience Memory：1) triggerRework() — 调用 recordLesson() 记录返工事件（标签：review/rework_needed/verdict/agent），包含任务描述、轮次、评分和问题描述；2) markTaskCompleted() — 当 reviewHistory.length > 1（经历返工后通过）时，调用 recordLesson() 记录返工成功经验（标签：review/rework_success/agent），包含返工轮次、最终评分和首次问题；3) markTaskFailedByReview() — 调用 recordLesson() 记录审查耗尽失败（标签：review/review_exhausted/failure/agent），包含总轮次、最终评分和问题。",
+    "reason": "将审查结果转化为 Agent 可检索的经验，形成审查→返工→成功/失败的完整经验链。让 Agent 从审查反馈中学习，未来避免类似的输出质量问题。",
+    "before_behavior": "P4 的 Experience Memory 只记录失败分析、恢复和成功经验，不记录审查相关经验。审查返工的过程和结果都丢失了。",
+    "after_behavior": "审查的每个关键节点都记录为 Experience Memory 的 lesson 类型经验：返工触发（哪些问题导致返工）、返工成功（经过几轮返工后通过、首次问题是什么）、审查耗尽失败（最终评分和问题）。Agent 未来执行类似任务时可检索到这些审查经验。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:45:00Z",
+    "phase": "P5-7",
+    "file_changed": "src/lib/scheduler-control.ts (review stats methods)",
+    "change_type": "MODIFIED",
+    "change_description": "在 SchedulerControl 类添加 getReviewStats() 和 getReviewsForTask() 方法。getReviewStats() 通过动态 require 委托给 reviewer 模块的 getReviewStats()，返回审查统计（总数/通过/拒绝/需修改/通过率/平均分/按策略/按Agent/按拒绝标准）。getReviewsForTask() 返回指定任务的审查历史（ReviewRecord[]）。与 P3 的 getFailureStats() 和 P4 的 getExperienceStats() 形成完整的监控 API。",
+    "reason": "需要在 Scheduler 层面暴露 Reviewer 的统计和查询能力，用于监控审查质量、调试返工问题和 API 暴露。",
+    "before_behavior": "SchedulerControl 暴露 getFailureStats()（P3）和 getExperienceStats()（P4），无审查统计接口。",
+    "after_behavior": "SchedulerControl 额外暴露 getReviewStats()（审查统计）和 getReviewsForTask()（任务审查历史），通过动态 require 调用 reviewer 模块，避免循环依赖。",
+    "test_result": "待测试"
+  },
+  {
+    "timestamp": "2026-08-18T00:50:00Z",
+    "phase": "P5-8",
+    "file_changed": "tests/reviewer.test.ts",
+    "change_type": "NEW",
+    "change_description": "创建 Reviewer 单元测试 — 覆盖所有核心功能：规则审查（占位符检测4种模式、长度检查过短/过长/有效、禁止短语检测、必需关键词检查、格式验证JSON/Markdown/Code/any）、评分审查（完整性/清晰度/可操作性/相关性）、综合审查（组合标准、高质量通过、自定义标准）、裁决判定（approved/rejected/needs_revision、关键失败自动拒绝、空输出处理）、反馈和建议生成（通过/拒绝/修改反馈、各标准建议、去重）、审查轮次跟踪、持久化和检索（按ID/按任务/最近/统计）、便捷函数（quickReview/deepReview）、formatReviewFeedback 格式化、Reviewer 单例、集成测试（完整返工周期模拟）、边缘案例（空白输出/超长描述/中文内容/纯代码/正则特殊字符）。共计 50+ 测试用例。",
+    "reason": "Reviewer 是输出质量门控的核心，需要全面的单元测试确保3种策略、裁决逻辑、反馈生成、持久化和统计正确。",
+    "before_behavior": "无 Reviewer 测试。",
+    "after_behavior": "50+ 测试用例覆盖所有核心功能，包括完整返工周期集成测试和中文/Unicode 边缘案例。每个测试使用独立的 .test-data 目录，beforeEach/afterEach 清理审查文件避免交叉污染。",
+    "test_result": "待测试（Node.js 未安装）"
+  }
+]

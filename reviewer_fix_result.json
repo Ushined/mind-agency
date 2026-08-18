@@ -1,0 +1,20 @@
+{
+  "tests_before": 66,
+  "passed_before": 64,
+  "failed_before": 2,
+  "tests_after": 71,
+  "passed_after": 71,
+  "failed_after": 0,
+  "contract_consistent": true,
+  "production_changes": [
+    "Added deterministic usability hard-rejection gate with a task-aware arithmetic short-answer exception.",
+    "Prevented approval when required, format, or custom criteria fail.",
+    "Prevented approval for long English content with no meaningful task-term overlap."
+  ],
+  "test_fixture_changes": [
+    "Added a fenced TypeScript code block to GOOD_OUTPUT because custom_code_check explicitly requires fenced code."
+  ],
+  "model_calls": 0,
+  "tool_calls": 0,
+  "tokens": 0
+}

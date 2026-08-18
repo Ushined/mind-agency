@@ -1,0 +1,1 @@
+{"source":"benchmark/results/exp_2026-08-17T03-39-57/metrics.json","success_rate":0.25,"tool_calls":13,"replanning_success_rate":0,"memory_utilization_rate":0.25,"self_correction_rate":0,"note":"Inherited baseline reported by existing benchmark artifact."}

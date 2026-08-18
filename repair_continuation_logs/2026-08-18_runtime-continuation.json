@@ -1,0 +1,29 @@
+[
+  {
+    "timestamp": "2026-08-18T02:41:00Z",
+    "file_changed": "src/lib/scheduler-control.ts",
+    "change_type": "bug_fix",
+    "reason": "ESM runtime could not resolve CommonJS require() calls, causing Failure Analyzer, Memory and Reviewer integrations to degrade silently.",
+    "old_behavior": "Scheduler used fallback classification and skipped experience/review integrations at runtime.",
+    "new_behavior": "Scheduler imports Harness collaborators through ESM, resets failure session state with scheduler reset, and records every decision in both task and global logs.",
+    "test_result": "failure-analyzer: 71/71 passed; scheduler focused suite: 29/33 passed, four legacy expectations conflict with active reviewer gate."
+  },
+  {
+    "timestamp": "2026-08-18T02:42:00Z",
+    "file_changed": "src/lib/atomic.ts",
+    "change_type": "reliability_fix",
+    "reason": "Date-only temporary names collide under concurrent writes.",
+    "old_behavior": "Atomic writes could fail with ENOENT when two writers selected the same millisecond temporary path.",
+    "new_behavior": "Temporary paths include process ID and UUID.",
+    "test_result": "Concurrent collision source removed; worker-shared cleanup remains a test-isolation concern."
+  },
+  {
+    "timestamp": "2026-08-18T02:43:00Z",
+    "file_changed": "benchmark/config.ts",
+    "change_type": "compatibility_fix",
+    "reason": "The ESM benchmark entry used __dirname and failed before execution.",
+    "old_behavior": "Benchmark aborted with ReferenceError: __dirname is not defined in ES module scope.",
+    "new_behavior": "Benchmark paths use fileURLToPath(import.meta.url).",
+    "test_result": "Benchmark entry runs; tool_usage is blocked at agent selection because this workspace has no benchmark provider/agent configuration."
+  }
+]

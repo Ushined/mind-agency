@@ -36,6 +36,7 @@ export enum EventType {
   TASK_BLOCKED = 'task.blocked', TASK_REVIEW_REQUESTED = 'task.review_requested',
   TASK_REVIEW_COMPLETED = 'task.review_completed',
   MESSAGE_SENT = 'message.sent', MESSAGE_MENTION = 'message.mention',
+  MESSAGE_RECEIVED = 'message.received', MESSAGE_ACKNOWLEDGED = 'message.acknowledged',
   POLL_RESULT = 'poll.result', POLL_ERROR = 'poll.error',
   WS_CONNECT = 'ws.connect', WS_DISCONNECT = 'ws.disconnect',
   EMAIL_RECEIVED = 'email.received', EMAIL_SENT = 'email.sent',
@@ -58,7 +59,9 @@ export interface DeadLetterEntry { event: EventMessage; failedSubIds: string[]; 
 
 const VALID_EVENT_TYPES = new Set(Object.values(EventType)) as Set<string>;
 const MAX_DEDUP = 10000; const BP_LIMIT = 1000; const ORPHAN_MS = 300000; const DLQ_MAX = 1000; const DLQ_SCAN_MS = 30000;
-const OUTBOX_DIR = path.join(AUDIT_DIR, 'outbox');
+// Keep message delivery available in lightweight/test deployments that only
+// configure MIND_DIR. Production data-dir exports AUDIT_DIR as usual.
+const OUTBOX_DIR = path.join(AUDIT_DIR || MIND_DIR, 'outbox');
 
 export class EventBus {
   private subs = new Map<string, SubEntry>();

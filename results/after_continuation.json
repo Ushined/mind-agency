@@ -1,0 +1,1 @@
+{"source":"benchmark/results/exp_2026-08-18T02-43-43","success_rate":0,"tool_calls":0,"failure_type":"agent_selection_failure","benchmark_status":"environment_blocked","note":"The ESM benchmark launcher is repaired, but no configured benchmark agent/provider exists (model unknown); this is not comparable performance data."}

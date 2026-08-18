@@ -5,14 +5,27 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
 
 /** Write atomically: write temp → rename (same fs = atomic on all major OS) */
 export function atomicWrite(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = filePath + '.' + Date.now() + '.tmp';
+  // Date.now() alone collides when independent runtime operations write the
+  // same index during the same millisecond (for example parallel workers).
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   fs.writeFileSync(tmp, content, 'utf-8');
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (e: any) {
+    if (e.code === 'EPERM' || e.code === 'EBUSY') {
+      try { fs.unlinkSync(filePath); } catch {}
+      fs.renameSync(tmp, filePath);
+    } else {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
+  }
 }
 
 /** Write a single chat message as its own file — no append, no concurrency issues.
